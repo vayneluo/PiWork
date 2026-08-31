@@ -172,13 +172,33 @@ const resource = (
 });
 
 const workDetail = (): WorkDetail => ({
-  summary: work,
+  summary: { ...work },
   runs: [],
   messages: [],
   events: [],
 });
 
 describe("createWorkStore", () => {
+  it("clears the running sidebar state when a Run completes", () => {
+    const store = createWorkStore(createMockTauriClient());
+    store.getState().upsertWork({
+      ...work,
+      status: "running",
+      updatedAt: "2026-07-28T09:00:01.000Z",
+    });
+    store.getState().applyEvent(event(1, { type: "runStarted", modelLabel: "gpt-5" }));
+
+    store.getState().applyEvent(event(2, {
+      type: "runCompleted",
+      summary: "本轮对话已结束。",
+      artifacts: [],
+      validation: [],
+      limitations: [],
+    }));
+
+    expect(store.getState().works.w1?.status).toBe("idle");
+  });
+
   it("clears the running sidebar state when Work delivery completes", () => {
     const store = createWorkStore(createMockTauriClient());
     store.getState().upsertWork({
@@ -263,11 +283,14 @@ describe("createWorkStore", () => {
     expect(store.getState().error).toBeNull();
   });
 
-  it("copies resource ids when an instruction is queued", () => {
-    const store = createWorkStore(createMockTauriClient());
+  it("copies resource ids when an instruction is queued", async () => {
+    const client = createMockTauriClient();
+    client.seed(workDetail());
+    const store = createWorkStore(client);
+    store.getState().upsertWork(work);
     const resourceIds = ["resource-1"];
 
-    store.getState().queueInstruction("w1", "Compare", [], resourceIds);
+    await store.getState().queueInstruction("w1", "Compare", [], resourceIds);
     resourceIds.push("resource-2");
 
     expect(store.getState().queuedInstructions.w1).toEqual([
@@ -277,6 +300,11 @@ describe("createWorkStore", () => {
         resourceIds: ["resource-1"],
       },
     ]);
+    expect(client.queueWorkInput).toHaveBeenCalledWith("w1", {
+      instruction: "Compare",
+      referencedFiles: [],
+      resourceIds: ["resource-1"],
+    });
   });
 
   it("hydrates Work resources beside the Work detail", async () => {
@@ -293,12 +321,42 @@ describe("createWorkStore", () => {
     expect(store.getState().resources.w1?.[0]?.id).toBe("resource-1");
   });
 
-  it("queues trimmed instructions per Work without creating events", () => {
-    const store = createWorkStore(unusedClient);
+  it("queues trimmed instructions per Work without creating events", async () => {
+    const outputs: StartWorkOutput[] = [];
+    const client: PiWorkClient = {
+      ...unusedClient,
+      queueWorkInput: async (workId, input) => {
+        const output: StartWorkOutput = {
+          assignment: assignmentSummary({
+            id: `assignment-${workId}`,
+            workId,
+            instruction: input.instruction,
+            status: "queued",
+            claimedAt: null,
+            startedAt: null,
+          }),
+          run: null,
+          userMessage: {
+            id: `message-${workId}`,
+            workId,
+            assignmentId: `assignment-${workId}`,
+            role: "user",
+            content: input.instruction,
+            resourceIds: [...input.resourceIds],
+            createdAt: "2026-07-28T09:00:01.000Z",
+          },
+        };
+        outputs.push(output);
+        return output;
+      },
+    };
+    const store = createWorkStore(client);
+    store.getState().upsertWork(work);
+    store.getState().upsertWork({ ...work, id: "w2", title: "Second Work" });
 
-    store.getState().queueInstruction("w1", "  Follow up  ", ["src/context.ts"]);
-    store.getState().queueInstruction("w1", "   ");
-    store.getState().queueInstruction("w2", "Second Work");
+    await store.getState().queueInstruction("w1", "  Follow up  ", ["src/context.ts"]);
+    await store.getState().queueInstruction("w1", "   ");
+    await store.getState().queueInstruction("w2", "Second Work");
 
     expect(store.getState().queuedInstructions).toEqual({
       w1: [
@@ -310,7 +368,9 @@ describe("createWorkStore", () => {
       ],
       w2: [{ prompt: "Second Work", referencedFiles: [], resourceIds: [] }],
     });
-    expect(store.getState().timelines).toEqual({});
+    expect(outputs).toHaveLength(2);
+    expect(store.getState().timelines.w1?.some(isWorkEventTimelineItem)).toBe(false);
+    expect(store.getState().timelines.w2?.some(isWorkEventTimelineItem)).toBe(false);
   });
 
   it("ignores a duplicate sequence for the same run", () => {
@@ -687,7 +747,7 @@ describe("createWorkStore", () => {
     await hydration;
 
     expect(store.getState().works.w1).toMatchObject({
-      status: "running",
+      status: "idle",
       updatedAt: "2026-07-28T11:00:00.000Z",
     });
   });
@@ -742,7 +802,7 @@ describe("createWorkStore", () => {
     ).toBe(false);
     expect(store.getState().lastSequenceByRun.r1).toBe(3);
     expect(store.getState().works.w1).toMatchObject({
-      status: "running",
+      status: "idle",
       updatedAt: "2026-07-28T09:00:03.000Z",
     });
   });
@@ -838,7 +898,7 @@ describe("createWorkStore", () => {
     ).toEqual([1, 2, 3]);
     expect(store.getState().lastSequenceByRun.r1).toBe(3);
     expect(store.getState().works.w1).toMatchObject({
-      status: "running",
+      status: "idle",
       updatedAt: "2026-07-28T09:00:03.000Z",
     });
   });
@@ -939,7 +999,7 @@ describe("createWorkStore", () => {
     expect(calls).toEqual([{ workId: "w1", prompt: "Ship it" }]);
     expect(result).toBe(output);
     expect(store.getState().works.w1).toMatchObject({
-      status: "running",
+      status: "queued",
       updatedAt: queuedRun.createdAt,
     });
     expect(store.getState().timelines.w1).toEqual([output.userMessage]);
@@ -969,11 +1029,14 @@ describe("createWorkStore", () => {
       startWork: async () => output,
     };
     const store = createWorkStore(client);
-    store.getState().upsertWork(work);
+    store.getState().upsertWork({ ...work, status: "draft" });
 
     await store.getState().startWork("w1", "Queue it");
 
-    expect(store.getState().works.w1).toEqual(work);
+    expect(store.getState().works.w1).toMatchObject({
+      status: "queued",
+      updatedAt: "2026-07-28T09:00:01.000Z",
+    });
     expect(store.getState().latestRuns.w1).toBeUndefined();
     expect(store.getState().timelines.w1).toEqual([{
       id: "message-queued",
@@ -984,6 +1047,87 @@ describe("createWorkStore", () => {
       resourceIds: [],
       createdAt: "2026-07-28T09:00:01.000Z",
     }]);
+  });
+
+  it("keeps a running Work running when another instruction is queued", async () => {
+    const output: StartWorkOutput = {
+      assignment: assignmentSummary({
+        id: "assignment-queued",
+        workId: "w1",
+        status: "queued",
+        startedAt: null,
+      }),
+      run: null,
+      userMessage: {
+        id: "message-follow-up",
+        workId: "w1",
+        assignmentId: "assignment-queued",
+        role: "user",
+        content: "Follow up",
+        resourceIds: [],
+        createdAt: "2026-07-28T09:00:02.000Z",
+      },
+    };
+    const client: PiWorkClient = {
+      ...unusedClient,
+      queueWorkInput: async () => output,
+    };
+    const store = createWorkStore(client);
+    store.getState().upsertWork({
+      ...work,
+      status: "running",
+      updatedAt: "2026-07-28T09:00:01.000Z",
+    });
+
+    await store.getState().queueInstruction("w1", "Follow up");
+
+    expect(store.getState().works.w1).toMatchObject({
+      status: "running",
+      updatedAt: "2026-07-28T09:00:01.000Z",
+    });
+    expect(store.getState().timelines.w1).toEqual([{
+      id: "message-follow-up",
+      workId: "w1",
+      runId: "assignment:assignment-queued",
+      role: "user",
+      content: "Follow up",
+      resourceIds: [],
+      createdAt: "2026-07-28T09:00:02.000Z",
+    }]);
+  });
+
+  it("applies a stopped Work detail after interrupt", async () => {
+    const detail: WorkDetail = {
+      summary: {
+        ...work,
+        status: "stopped",
+        updatedAt: "2026-07-28T09:00:03.000Z",
+      },
+      runs: [{
+        ...run,
+        status: "stopped",
+        completedAt: "2026-07-28T09:00:03.000Z",
+      }],
+      messages: [],
+      events: [],
+    };
+    const client: PiWorkClient = {
+      ...unusedClient,
+      stopWork: async () => detail,
+    };
+    const store = createWorkStore(client);
+    store.getState().upsertWork({
+      ...work,
+      status: "running",
+      updatedAt: "2026-07-28T09:00:01.000Z",
+    });
+
+    await store.getState().stopWork("w1");
+
+    expect(store.getState().works.w1).toMatchObject({
+      status: "stopped",
+      updatedAt: "2026-07-28T09:00:03.000Z",
+    });
   });
 
   it("deduplicates the same authoritative message across live start and hydration", async () => {
@@ -1305,7 +1449,7 @@ describe("createWorkStore", () => {
     expect(store.getState().loading).toBe(false);
   });
 
-  it("keeps a completed Run non-terminal until a delivery is accepted", async () => {
+  it("does not let a late start response revive a completed Run as running", async () => {
     const startResult = deferred<StartWorkOutput>();
     const client: PiWorkClient = {
       ...unusedClient,
@@ -1332,7 +1476,7 @@ describe("createWorkStore", () => {
     await starting;
 
     expect(store.getState().works.w1).toMatchObject({
-      status: "running",
+      status: "idle",
       updatedAt: "2026-07-28T09:00:01.000Z",
     });
   });
@@ -1372,7 +1516,7 @@ describe("createWorkStore", () => {
     });
 
     expect(store.getState().works.w1).toMatchObject({
-      status: "running",
+      status: "idle",
       updatedAt: "2026-07-28T09:00:03.000Z",
     });
   });

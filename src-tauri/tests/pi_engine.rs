@@ -2,11 +2,14 @@ use std::path::Path;
 
 use piwork_lib::{
     engine::{
-        EngineAdapter, EngineCapabilities, EngineEvent,
-        pi::{PiEngineAdapter, PiProviderConfig, RpcEventTranslator},
+        EngineEvent,
+        pi::{PiProviderConfig, RpcEventTranslator},
     },
     model::{ModelProvider, RuntimeModelConfiguration},
 };
+
+#[cfg(any(windows, target_os = "macos"))]
+use piwork_lib::engine::{EngineAdapter, EngineCapabilities, pi::PiEngineAdapter};
 use serde_json::json;
 
 fn configuration(provider: ModelProvider) -> RuntimeModelConfiguration {
@@ -18,7 +21,7 @@ fn configuration(provider: ModelProvider) -> RuntimeModelConfiguration {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_declares_only_capabilities_verified_by_its_rpc_translation_and_control_paths() {
     use std::sync::Arc;

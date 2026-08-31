@@ -1,11 +1,7 @@
-use std::{
-    collections::HashMap,
-    future::Future,
-    path::{Path, PathBuf},
-    process::Command,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashMap, future::Future, path::PathBuf, sync::Arc, time::Duration};
+
+#[cfg(any(windows, target_os = "macos"))]
+use std::{path::Path, process::Command, sync::Mutex};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -20,8 +16,12 @@ use piwork_lib::{
         EngineAdapter, EngineCapabilities, EngineError, EngineEvent, EngineInput, EngineRunContext,
         EngineRunIdentity, EngineSessionRef,
         fake::{FakeEngineAdapter, FakeEngineConfig, FakeRunBehavior, FakeStartBarrier},
-        pi::PiEngineAdapter,
     },
+};
+
+#[cfg(any(windows, target_os = "macos"))]
+use piwork_lib::{
+    engine::pi::PiEngineAdapter,
     model::{
         AvailableModel, CredentialVault, ModelConfigurationRepository, ModelConnectionInput,
         ModelConnectionResult, ModelConnectionTester, ModelProvider, ModelService,
@@ -123,6 +123,7 @@ fn minimal_capabilities() -> EngineCapabilities {
     EngineCapabilities::default()
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn pi_capabilities() -> EngineCapabilities {
     EngineCapabilities {
         session_resume: true,
@@ -343,6 +344,7 @@ fn assert_event_contract(events: &[EngineEvent], capabilities: EngineCapabilitie
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 enum FixtureScenario {
     Complete,
     HoldUntilAbort,
@@ -357,7 +359,9 @@ enum FixtureScenario {
     Backpressure,
     MalformedBackpressure,
     InvalidUtf8Backpressure,
+    #[cfg_attr(not(windows), allow(dead_code))]
     InheritedStderrComplete,
+    #[cfg_attr(not(windows), allow(dead_code))]
     InheritedStderrHold,
     StartupBarrier,
     AbortBarrier,
@@ -434,11 +438,13 @@ impl AdapterFactory for FakeAdapterFactory {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Default)]
 struct FixtureVault {
     secrets: Mutex<HashMap<String, String>>,
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 impl CredentialVault for FixtureVault {
     fn store_api_key(&self, configuration_id: &str, api_key: &str) -> Result<(), String> {
         self.secrets
@@ -471,8 +477,10 @@ impl CredentialVault for FixtureVault {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 struct FixtureConnectionTester;
 
+#[cfg(any(windows, target_os = "macos"))]
 #[async_trait]
 impl ModelConnectionTester for FixtureConnectionTester {
     async fn test(&self, _input: &ModelConnectionInput) -> Result<ModelConnectionResult, String> {
@@ -485,6 +493,7 @@ impl ModelConnectionTester for FixtureConnectionTester {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 async fn fixture_model_service() -> Arc<ModelService> {
     let database = Database::open_in_memory().await.unwrap();
     let service = Arc::new(ModelService::new(
@@ -505,6 +514,7 @@ async fn fixture_model_service() -> Arc<ModelService> {
     service
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn node_executable() -> PathBuf {
     let output = if cfg!(windows) {
         Command::new("where.exe").arg("node.exe").output()
@@ -524,6 +534,7 @@ fn node_executable() -> PathBuf {
         .expect("Node lookup returned no executable")
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn install_node_fixture(root: &Path, scenario: FixtureScenario) -> PathBuf {
     let bundle = root.join("bundle");
     let fixture_directory = bundle.join("fixture");
@@ -561,6 +572,7 @@ const path = require('path');
 const childProcess = require('child_process');
 const scenario = '{scenario}';
 fs.writeFileSync(path.join(__dirname, 'argv.json'), JSON.stringify(process.argv.slice(2)));
+fs.writeFileSync(path.join(__dirname, 'sidecar-pid'), String(process.pid));
 const rl = readline.createInterface({{ input: process.stdin }});
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 const marker = name => path.join(__dirname, name);
@@ -711,11 +723,13 @@ rl.on('line', line => {{
     script_path
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 struct PiFixtureAdapter {
     inner: PiEngineAdapter,
     _root: tempfile::TempDir,
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 #[async_trait]
 impl EngineAdapter for PiFixtureAdapter {
     fn kind(&self) -> &'static str {
@@ -765,8 +779,10 @@ impl EngineAdapter for PiFixtureAdapter {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 struct PiAdapterFactory;
 
+#[cfg(any(windows, target_os = "macos"))]
 #[async_trait]
 impl AdapterFactory for PiAdapterFactory {
     fn name(&self) -> &'static str {
@@ -794,6 +810,7 @@ impl AdapterFactory for PiAdapterFactory {
 }
 
 fn adapter_factories() -> Vec<Box<dyn AdapterFactory>> {
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
     let mut factories: Vec<Box<dyn AdapterFactory>> = vec![
         Box::new(FakeAdapterFactory {
             profile: FakeProfile::Full,
@@ -802,15 +819,17 @@ fn adapter_factories() -> Vec<Box<dyn AdapterFactory>> {
             profile: FakeProfile::Minimal,
         }),
     ];
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     factories.push(Box::new(PiAdapterFactory));
     factories
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn fixture_marker(root: &Path, name: &str) -> PathBuf {
     root.join("bundle").join("fixture").join(name)
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 async fn wait_for_fixture_marker(root: &Path, name: &str) {
     let path = fixture_marker(root, name);
     let label = format!("Pi fixture marker {name}");
@@ -822,9 +841,19 @@ async fn wait_for_fixture_marker(root: &Path, name: &str) {
     .await;
 }
 
+#[cfg(windows)]
 fn fixture_descendant_pid(root: &Path) -> u32 {
     std::fs::read_to_string(fixture_marker(root, "stderr-holder-entered"))
         .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn fixture_sidecar_pid(root: &Path) -> u32 {
+    std::fs::read_to_string(fixture_marker(root, "sidecar-pid"))
+        .unwrap()
+        .trim()
         .parse()
         .unwrap()
 }
@@ -856,16 +885,19 @@ fn process_is_alive(process_id: u32) -> bool {
     alive
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn process_is_alive(process_id: u32) -> bool {
     unsafe extern "C" {
         fn kill(process_id: i32, signal: i32) -> i32;
     }
 
-    unsafe { kill(process_id as i32, 0) == 0 }
-    || std::io::Error::last_os_error().raw_os_error() == Some(1)
+    if unsafe { kill(process_id as i32, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
 }
 
+#[cfg(windows)]
 async fn release_fixture_descendant_if_alive(root: &Path, process_id: u32) {
     if process_is_alive(process_id) {
         std::fs::write(fixture_marker(root, "stderr-holder-release"), b"release").unwrap();
@@ -873,6 +905,7 @@ async fn release_fixture_descendant_if_alive(root: &Path, process_id: u32) {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 async fn abort_returned_before_fixture_marker(
     root: &Path,
     abort: &tokio::task::JoinHandle<Result<(), EngineError>>,
@@ -892,6 +925,7 @@ async fn abort_returned_before_fixture_marker(
     .await
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 async fn start_returned_before_fixture_marker(
     root: &Path,
     marker_name: &str,
@@ -912,6 +946,7 @@ async fn start_returned_before_fixture_marker(
     .await
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 async fn pi_fixture_adapter(root: &Path, scenario: FixtureScenario) -> Arc<PiEngineAdapter> {
     Arc::new(
         PiEngineAdapter::production_with_executable(
@@ -924,7 +959,37 @@ async fn pi_fixture_adapter(root: &Path, scenario: FixtureScenario) -> Arc<PiEng
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test]
+async fn aborting_production_pi_leaves_the_sidecar_process_dead() {
+    let root = tempfile::tempdir().unwrap();
+    let adapter = pi_fixture_adapter(root.path(), FixtureScenario::HoldUntilAbort).await;
+    let (sender, mut receiver) = mpsc::channel(8);
+    adapter
+        .start(context("run-sidecar-reap", 0), input("hold"), sender)
+        .await
+        .unwrap();
+    wait_for_fixture_marker(root.path(), "sidecar-pid").await;
+    let sidecar_pid = fixture_sidecar_pid(root.path());
+    assert!(
+        process_is_alive(sidecar_pid),
+        "fixture sidecar must be running before abort"
+    );
+    assert!(matches!(
+        receive_event(&mut receiver).await,
+        EngineEvent::RunStarted { .. }
+    ));
+
+    adapter.abort("run-sidecar-reap").await.unwrap();
+    collect_closed(receiver).await;
+
+    assert!(
+        !process_is_alive(sidecar_pid),
+        "cancel must leave the session-leader sidecar dead; this does not claim Job Object isolation for descendants that left the session"
+    );
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_uses_effective_permission_for_execution_tools() {
     let root = tempfile::tempdir().unwrap();
@@ -958,7 +1023,7 @@ async fn pi_uses_effective_permission_for_execution_tools() {
     assert!(!tools.contains("bash"));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_startup_crash_diagnostic_does_not_include_stderr_or_launch_secrets() {
     let root = tempfile::tempdir().unwrap();
@@ -1007,7 +1072,7 @@ async fn pi_startup_crash_diagnostic_does_not_include_stderr_or_launch_secrets()
     );
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_prompt_rejection_diagnostic_ignores_rpc_details_and_stderr() {
     let root = tempfile::tempdir().unwrap();
@@ -1072,7 +1137,7 @@ async fn pi_prompt_rejection_diagnostic_ignores_rpc_details_and_stderr() {
     );
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_startup_timeout_diagnostic_ignores_stderr() {
     let root = tempfile::tempdir().unwrap();
@@ -1133,7 +1198,7 @@ async fn pi_startup_timeout_diagnostic_ignores_stderr() {
     assert_one_terminal(&collect_closed(retry_receiver).await);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_buffers_pre_acceptance_events_until_after_run_started() {
     let root = tempfile::tempdir().unwrap();
@@ -1169,7 +1234,7 @@ async fn pi_buffers_pre_acceptance_events_until_after_run_started() {
     assert_one_terminal(&events);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_start_returns_before_capacity_one_pre_acceptance_buffer_flush() {
     let root = tempfile::tempdir().unwrap();
@@ -1204,7 +1269,7 @@ async fn pi_start_returns_before_capacity_one_pre_acceptance_buffer_flush() {
     assert_one_terminal(&events);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_immediate_abort_after_acceptance_still_delivers_run_started_before_one_terminal() {
     let root = tempfile::tempdir().unwrap();
@@ -1229,7 +1294,7 @@ async fn pi_immediate_abort_after_acceptance_still_delivers_run_started_before_o
     assert_one_terminal(&events);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_treats_a_pre_acceptance_terminal_as_startup_failure() {
     let root = tempfile::tempdir().unwrap();
@@ -1253,7 +1318,7 @@ async fn pi_treats_a_pre_acceptance_terminal_as_startup_failure() {
     ));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_rejects_a_pre_acceptance_event_flood_without_filling_the_sink() {
     let root = tempfile::tempdir().unwrap();
@@ -1290,7 +1355,7 @@ async fn pi_rejects_a_pre_acceptance_event_flood_without_filling_the_sink() {
     assert!(receiver.recv().await.is_none());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_runtime_context_redacts_sensitive_raw_events() {
     let root = tempfile::tempdir().unwrap();
@@ -1325,7 +1390,7 @@ async fn pi_runtime_context_redacts_sensitive_raw_events() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_reserves_a_run_before_concurrent_startup() {
     let root = tempfile::tempdir().unwrap();
@@ -1368,7 +1433,7 @@ async fn pi_reserves_a_run_before_concurrent_startup() {
     assert!(matches!(second, Ok(Err(EngineError::Start(_)))));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_abort_waits_for_child_exit_and_cleanup_acknowledgement() {
     let root = tempfile::tempdir().unwrap();
@@ -1398,7 +1463,7 @@ async fn pi_abort_waits_for_child_exit_and_cleanup_acknowledgement() {
     assert!(!root.path().join("runtime/run-abort-ack/agent").exists());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_abort_interrupts_sink_backpressure_and_delivers_a_terminal_after_cleanup() {
     let root = tempfile::tempdir().unwrap();
@@ -1467,7 +1532,7 @@ async fn pi_abort_interrupts_sink_backpressure_and_delivers_a_terminal_after_cle
     assert!(receiver.recv().await.is_none());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_abort_fails_boundedly_when_capacity_one_sink_is_never_drained() {
     let root = tempfile::tempdir().unwrap();
@@ -1530,7 +1595,7 @@ async fn pi_abort_fails_boundedly_when_capacity_one_sink_is_never_drained() {
     ));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_abort_interrupts_error_terminal_backpressure() {
     for (scenario, run_id) in [
@@ -1589,6 +1654,9 @@ async fn pi_abort_interrupts_error_terminal_backpressure() {
     }
 }
 
+// Windows Job Objects reap even Node children spawned with `detached: true`.
+// Unix process groups cannot: those children call setsid() and may leak.
+// Keep this assertion Windows-only so macOS is not treated as Job Object equivalent.
 #[cfg(windows)]
 #[tokio::test]
 async fn pi_completion_reaps_a_descendant_that_inherits_stderr() {
@@ -1623,6 +1691,8 @@ async fn pi_completion_reaps_a_descendant_that_inherits_stderr() {
     );
 }
 
+// See pi_completion_reaps_a_descendant_that_inherits_stderr: detached descendants
+// are a Job Object guarantee, not a process-group guarantee.
 #[cfg(windows)]
 #[tokio::test]
 async fn pi_abort_reaps_a_descendant_that_inherits_stderr() {
@@ -1661,6 +1731,8 @@ async fn pi_abort_reaps_a_descendant_that_inherits_stderr() {
     );
 }
 
+// See pi_completion_reaps_a_descendant_that_inherits_stderr: detached descendants
+// are a Job Object guarantee, not a process-group guarantee.
 #[cfg(windows)]
 #[tokio::test]
 async fn dropping_pi_reaps_a_descendant_that_inherits_stderr() {
@@ -1701,7 +1773,7 @@ async fn dropping_pi_reaps_a_descendant_that_inherits_stderr() {
     );
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_rejects_restart_while_abort_cleanup_is_in_progress() {
     let root = tempfile::tempdir().unwrap();
@@ -1738,7 +1810,7 @@ async fn pi_rejects_restart_while_abort_cleanup_is_in_progress() {
     assert!(matches!(restart, Err(EngineError::Start(_))));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn pi_allows_same_run_restart_after_abort_cleanup_acknowledgement() {
     let root = tempfile::tempdir().unwrap();
@@ -1787,7 +1859,7 @@ async fn pi_allows_same_run_restart_after_abort_cleanup_acknowledgement() {
     collect_closed(second_receiver).await;
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn cancelling_a_pi_abort_caller_does_not_strand_completion() {
     let root = tempfile::tempdir().unwrap();
@@ -1844,7 +1916,7 @@ async fn cancelling_a_pi_abort_caller_does_not_strand_completion() {
     collect_closed(restarted_receiver).await;
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn dropping_pi_after_receiver_close_releases_the_node_process() {
     let root = tempfile::tempdir().unwrap();
@@ -1909,7 +1981,7 @@ async fn dropping_a_holding_fake_releases_its_run_task() {
     assert!(matches!(events.last(), Some(EngineEvent::RunFailed { .. })));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn cancelling_pi_startup_sends_abort_and_reaps_the_node_process() {
     let root = tempfile::tempdir().unwrap();

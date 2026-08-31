@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, future::Future, sync::Arc};
+use std::{collections::BTreeSet, future::Future, path::PathBuf, sync::Arc};
 
 #[cfg(all(test, windows))]
 #[link(name = "resource", kind = "static")]
@@ -33,6 +33,9 @@ type StartupError = Box<dyn std::error::Error>;
 type StartupResult<T> = Result<T, StartupError>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// `Retry` is only produced on Windows (see `prompt_startup_failure` below); other
+// platforms only ever exercise it through the cross-platform tests.
+#[cfg_attr(not(windows), allow(dead_code))]
 enum StartupFailureDecision {
     Retry,
     Exit,
@@ -88,7 +91,8 @@ fn prompt_startup_failure(notice: &StartupFailureNotice) -> StartupResult<Startu
 #[cfg(not(windows))]
 fn prompt_startup_failure(notice: &StartupFailureNotice) -> StartupResult<StartupFailureDecision> {
     eprintln!("CoDo startup failed ({}).", notice.code);
-    Err(std::io::Error::other("native startup failure dialog is unavailable").into())
+    eprintln!("{}", notice.body);
+    Ok(StartupFailureDecision::Exit)
 }
 
 trait SecondInstanceWindow {
@@ -123,6 +127,26 @@ fn production_agent_tools() -> BTreeSet<String> {
         .copied()
         .map(String::from)
         .collect()
+}
+
+fn production_engine_adapter(
+    model_service: Arc<model::ModelService>,
+    engine_sessions_dir: PathBuf,
+    runtime_dir: PathBuf,
+    bundled_pi: Option<PathBuf>,
+    host_tool_extension: PathBuf,
+    extension_service: Arc<extensions::ExtensionService>,
+) -> Result<Arc<dyn engine::EngineAdapter>, engine::EngineError> {
+    Ok(Arc::new(
+        engine::pi::PiEngineAdapter::production_with_executable(
+            model_service,
+            engine_sessions_dir,
+            runtime_dir,
+            bundled_pi,
+        )?
+        .with_host_tool_extension(host_tool_extension)
+        .with_extension_service(extension_service),
+    ))
 }
 
 fn production_agent_engine_capabilities() -> BTreeSet<String> {
@@ -193,7 +217,7 @@ fn application_builder() -> tauri::Builder<tauri::Wry> {
                 )
                 .ok();
             let observer = engine::activity_observer::ActivityObserverHandle::in_process();
-            tauri::async_runtime::block_on(orchestrate_startup(
+            match tauri::async_runtime::block_on(orchestrate_startup(
                 || {
                     let database_path = database_path.clone();
                     let app_handle = app_handle.clone();
@@ -215,13 +239,19 @@ fn application_builder() -> tauri::Builder<tauri::Wry> {
                                 observer.clone(),
                             ),
                         );
-                        let assignment_sink: Arc<dyn assignment::repository::AssignmentEventSink> =
+                        let assignment_sink: Arc<dyn assignment::event_outbox::AssignmentEventSink> =
                             publisher.clone();
-                        let assignment_repository = assignment::repository::AssignmentRepository::initialize_with_event_sink(
-                            database.pool().clone(),
-                            assignment_sink,
-                        )
-                        .await?;
+                        let assignment_event_outbox =
+                            assignment::event_outbox::AssignmentEventOutbox::new(
+                                database.pool().clone(),
+                                assignment_sink,
+                            );
+                        assignment_event_outbox.recover().await?;
+                        let assignment_repository =
+                            assignment::repository::AssignmentRepository::with_outbox(
+                                database.pool().clone(),
+                                assignment_event_outbox.clone(),
+                            );
                         // Recover assignments orphaned by a previous process before
                         // the window is shown or the scheduler starts dispatching.
                         assignment_repository.recover_orphans(&[]).await?;
@@ -248,6 +278,7 @@ fn application_builder() -> tauri::Builder<tauri::Wry> {
                             resource_service,
                             agent_repository,
                             publisher,
+                            assignment_event_outbox,
                             assignment_repository,
                             database.pool().clone(),
                         ))
@@ -259,6 +290,7 @@ fn application_builder() -> tauri::Builder<tauri::Wry> {
                     resource_service,
                     agent_repository,
                     publisher,
+                    assignment_event_outbox,
                     assignment_repository,
                     pool,
                 )| -> StartupResult<()> {
@@ -280,20 +312,25 @@ fn application_builder() -> tauri::Builder<tauri::Wry> {
                             "bundled PiWork host tools extension is unavailable",
                         )
                     })?;
-                    let engine = Arc::new(
-                        engine::pi::PiEngineAdapter::production_with_executable(
-                            Arc::clone(&model_service),
-                            engine_sessions_dir.clone(),
-                            runtime_dir.clone(),
-                            bundled_pi.clone(),
-                        )?
-                        .with_host_tool_extension(host_tool_extension)
-                        .with_extension_service(Arc::clone(&extension_service)),
-                    );
+                    let engine = production_engine_adapter(
+                        Arc::clone(&model_service),
+                        engine_sessions_dir.clone(),
+                        runtime_dir.clone(),
+                        bundled_pi.clone(),
+                        host_tool_extension,
+                        Arc::clone(&extension_service),
+                    )?;
                     if !app.manage(observer.clone()) {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::AlreadyExists,
                             "PiWork activity observer is already managed",
+                        )
+                        .into());
+                    }
+                    if !app.manage(assignment_event_outbox.clone()) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "PiWork assignment event outbox is already managed",
                         )
                         .into());
                     }
@@ -312,7 +349,7 @@ fn application_builder() -> tauri::Builder<tauri::Wry> {
                         assignment_repository.clone(),
                         repository.clone(),
                         agent_repository.clone(),
-                        Arc::clone(&engine) as Arc<dyn engine::EngineAdapter>,
+                        Arc::clone(&engine),
                         Arc::clone(&publisher) as Arc<dyn engine::publisher::EventPublisher>,
                         format!("piwork-scheduler-{}", uuid::Uuid::new_v4()),
                         "Pi",
@@ -417,7 +454,18 @@ fn application_builder() -> tauri::Builder<tauri::Wry> {
                     Ok(())
                 },
                 prompt_startup_failure,
-            ))
+            )) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    eprintln!("CoDo startup error: {error}");
+                    #[cfg(not(windows))]
+                    std::process::exit(1);
+                    #[cfg(windows)]
+                    {
+                        Err(error)
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             work::commands::get_default_project_directory,
@@ -589,7 +637,9 @@ mod tests {
             .values()
             .windows(2)
             .find(|pair| pair[0] == "--tools")
-            .expect("Pi runtime arguments must include --tools")[1]
+            .expect(
+                "Pi runtime arguments must include --tools so production Work can constrain sidecar tools",
+            )[1]
             .split(',')
             .map(String::from)
             .collect::<std::collections::BTreeSet<_>>();
@@ -599,39 +649,90 @@ mod tests {
                 .map(|tool| String::from(*tool))
                 .collect();
 
-        assert_eq!(runtime_tools, tools);
-        assert_eq!(production_source_tools, tools);
-        assert_eq!(super::production_agent_tools(), tools);
+        assert_eq!(
+            runtime_tools, tools,
+            "Pi runtime --tools must cover every tool required by migrated executable capability packs so those packs can run in production Work"
+        );
+        assert_eq!(
+            production_source_tools, tools,
+            "the Pi production tool source must match migrated executable capability pack requirements"
+        );
+        assert_eq!(
+            super::production_agent_tools(),
+            tools,
+            "production Agent assembly must admit the same tools the Pi runtime allowlists, so assembled Agents can use executable packs"
+        );
         assert_eq!(
             super::production_agent_engine_capabilities(),
             engine_capabilities,
+            "production Agent assembly must declare the same engine capabilities required by migrated executable packs"
         );
     }
 
-    #[test]
-    fn production_agent_allowlist_delegates_to_pi_runtime_tool_source() {
-        let source = include_str!("lib.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
+    async fn assemble_production_engine()
+    -> Result<Arc<dyn crate::engine::EngineAdapter>, crate::engine::EngineError> {
+        use crate::model::{ModelConfigurationRepository, ModelService};
 
-        assert!(production.contains("engine::pi::production_pi_tool_ids()"));
-        assert!(
-            !production
-                .contains("[\"read\", \"grep\", \"find\", \"ls\", \"edit\", \"write\", \"bash\"]")
-        );
-    }
-
-    #[test]
-    fn production_uses_pi_rpc_instead_of_direct_model_completion() {
-        let source = include_str!("lib.rs");
-        let assembly = source
-            .split("fn application_builder()")
-            .nth(1)
-            .unwrap()
-            .split("#[cfg_attr(mobile")
-            .next()
+        let database = crate::storage::sqlite::Database::open_in_memory()
+            .await
             .unwrap();
-        assert!(assembly.contains("engine::pi::PiEngineAdapter::production_with_executable"));
-        assert!(!assembly.contains("ConfiguredModelEngineAdapter::new"));
+        let model_service = Arc::new(
+            ModelService::production(ModelConfigurationRepository::new(database.pool().clone()))
+                .unwrap(),
+        );
+        let extension_service = Arc::new(
+            crate::extensions::ExtensionService::new(database.pool().clone(), None).unwrap(),
+        );
+        let temporary_directory = tempfile::tempdir().unwrap();
+        super::production_engine_adapter(
+            model_service,
+            temporary_directory.path().join("sessions"),
+            temporary_directory.path().join("runtime"),
+            Some(std::env::current_exe().unwrap()),
+            temporary_directory.path().join("piwork-host-tools.ts"),
+            extension_service,
+        )
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn production_engine_selects_pi_rpc_instead_of_direct_model_completion() {
+        let engine = assemble_production_engine()
+            .await
+            .expect("supported platforms must construct the Pi RPC engine for production Work");
+
+        assert_eq!(
+            engine.kind(),
+            "pi_rpc",
+            "production Work execution must run through the Pi RPC engine, not a direct model-completion adapter"
+        );
+        let capabilities = engine.capabilities();
+        assert!(
+            capabilities.thought_stream
+                && capabilities.tool_progress
+                && capabilities.usage_reporting,
+            "production engine must expose Pi RPC activity (thought, tool progress, usage), not a direct model-completion stub: {capabilities:?}"
+        );
+        assert!(
+            !capabilities.permission_requests,
+            "production Pi RPC still auto-approves tools; a permission-requesting adapter is a different engine"
+        );
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[tokio::test]
+    async fn production_engine_fail_closes_instead_of_direct_model_completion() {
+        use crate::engine::EngineError;
+
+        match assemble_production_engine().await {
+            Err(EngineError::Unsupported("pi_rpc_windows_only")) => {}
+            Err(error) => panic!(
+                "unsupported platforms must fail closed on the Pi RPC engine rather than falling back to direct model completion; got Err({error:?})"
+            ),
+            Ok(_) => panic!(
+                "unsupported platforms must fail closed on the Pi RPC engine rather than falling back to direct model completion; got Ok"
+            ),
+        }
     }
 
     #[test]
@@ -665,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn production_initializes_and_manages_the_assignment_outbox_before_readiness() {
+    fn production_recovers_and_hosts_the_assignment_event_outbox_before_readiness() {
         let source = include_str!("lib.rs");
         let assembly = source
             .split("fn application_builder()")
@@ -677,12 +778,21 @@ mod tests {
         let publisher = assembly
             .find("engine::publisher::TauriEventPublisher::with_observer")
             .expect("production assignment sink does not use the shared Tauri publisher");
-        let initialize = assembly
-            .find("assignment::repository::AssignmentRepository::initialize_with_event_sink")
-            .expect("production startup does not recover and drain the assignment outbox");
-        let manage = assembly
-            .find("app.manage(assignment_repository.clone())")
-            .expect("the initialized assignment repository is not retained in managed state");
+        let sink = assembly
+            .find("assignment::event_outbox::AssignmentEventSink")
+            .expect("production does not use the Outbox transport trait as the assignment sink");
+        let outbox = assembly
+            .find("assignment::event_outbox::AssignmentEventOutbox::new")
+            .expect("production does not construct the Assignment Event Outbox");
+        let recover = assembly
+            .find("assignment_event_outbox.recover()")
+            .expect("production startup does not recover the Assignment Event Outbox");
+        let manage_outbox = assembly
+            .find("app.manage(assignment_event_outbox.clone())")
+            .expect("the recovered Assignment Event Outbox is not retained in managed state");
+        let persist_clone = assembly
+            .find("assignment::repository::AssignmentRepository::with_outbox")
+            .expect("Assignment persistence does not take a clone of the recovered Outbox");
         let drain_command = assembly
             .find("assignment::commands::drain_assignment_event_outbox")
             .expect("the frontend-ready outbox drain command is not registered");
@@ -690,8 +800,75 @@ mod tests {
             .find(".show()?")
             .expect("the main window readiness boundary is missing");
 
-        assert!(publisher < initialize && initialize < manage && manage < show);
-        assert!(manage < drain_command);
+        assert!(publisher < sink && sink < outbox && outbox < recover);
+        assert!(recover < persist_clone && recover < manage_outbox && manage_outbox < show);
+        assert!(manage_outbox < drain_command);
+        assert!(
+            !assembly.contains("AssignmentRepository::initialize_with_event_sink"),
+            "production must not recover through Assignment persistence"
+        );
+        assert!(
+            !assembly.contains("AssignmentRepository::with_event_sink"),
+            "production must not start with a live sink that skips recover"
+        );
+        assert!(
+            !assembly.contains("AssignmentRepository::new("),
+            "production must not start Assignment persistence without a sink"
+        );
+    }
+
+    #[test]
+    fn frontend_ready_drain_command_targets_the_hosted_outbox() {
+        let source = include_str!("assignment/commands.rs");
+        assert!(
+            source.contains("State<'_, AssignmentEventOutbox>"),
+            "drain command must depend on the hosted Outbox"
+        );
+        assert!(
+            source.contains("outbox.drain()"),
+            "drain command must return the Outbox drain Result"
+        );
+        assert!(
+            !source.contains("drain_pending_events"),
+            "drain command must not go through Assignment persistence"
+        );
+    }
+
+    #[test]
+    fn assignment_persistence_does_not_expose_event_delivery() {
+        let source = include_str!("assignment/repository.rs");
+        assert!(
+            !source.contains("pub use super::event_outbox::"),
+            "persist must not re-export delivery types; callers import them from the Outbox"
+        );
+        assert!(
+            !source.contains("pub async fn pending_event_deliveries"),
+            "persist must not expose pending diagnostics"
+        );
+        assert!(
+            !source.contains("pub async fn drain_pending_events"),
+            "persist must not expose drain"
+        );
+        assert!(
+            !source.contains("initialize_with_event_sink"),
+            "persist must not recover through initialize"
+        );
+        assert!(
+            source.contains("pub fn new("),
+            "tests that do not observe delivery still construct from a pool"
+        );
+        assert!(
+            source.contains("pub fn with_event_sink("),
+            "integration tests that need a live sink still construct without recover"
+        );
+        assert!(
+            source.contains("async fn drain_after_commit"),
+            "commit still best-effort drains through the held Outbox clone"
+        );
+        assert!(
+            !source.contains("pub async fn drain_after_commit"),
+            "post-commit drain is not part of the persist interface"
+        );
     }
 
     #[test]
@@ -725,11 +902,170 @@ mod tests {
             config["bundle"]["resources"]["binaries/pi-sidecar"],
             "pi-sidecar"
         );
+        assert_eq!(
+            config["bundle"]["resources"]["binaries/document-runtime"],
+            "document-runtime"
+        );
         assert!(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../NOTICE")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn macos_bundle_target_is_dmg_while_windows_keeps_nsis() {
+        let windows: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(windows["bundle"]["targets"], serde_json::json!(["nsis"]));
+
+        let macos_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.macos.conf.json");
+        let macos: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&macos_path).expect("macOS packaging config"),
+        )
+        .unwrap();
+        assert_eq!(macos["bundle"]["targets"], serde_json::json!(["dmg"]));
+        let before_dev = macos["build"]["beforeDevCommand"]
+            .as_str()
+            .expect("macOS beforeDevCommand");
+        assert!(
+            before_dev.contains("scripts/bundle-pi-web-access.sh"),
+            "macOS tauri dev must generate the gitignored pi-web-access extension"
+        );
+        assert!(
+            before_dev.contains("scripts/fetch-darwin-node.sh"),
+            "macOS tauri dev must fetch the gitignored Darwin Node runtime"
+        );
+        let before = macos["build"]["beforeBuildCommand"]
+            .as_str()
+            .expect("macOS beforeBuildCommand");
+        assert!(
+            before.contains("scripts/bundle-pi-web-access.sh"),
+            "macOS packaging must generate the gitignored pi-web-access extension"
+        );
+        assert!(
+            before.contains("scripts/build-document-runtime.sh release"),
+            "macOS packaging must ship the release document-runtime helper"
+        );
+        assert!(
+            !before.to_ascii_lowercase().contains("powershell"),
+            "macOS packaging must not depend on PowerShell"
+        );
+        assert!(
+            macos["bundle"]["resources"]
+                .get("binaries/windows/node.exe")
+                .is_none(),
+            "macOS packaging must not pull in the Windows Node runtime"
+        );
+    }
+
+    #[test]
+    fn darwin_sidecar_node_is_gitignored_and_windows_node_exe_remains_versioned() {
+        let gitignore = include_str!("../../.gitignore");
+        assert!(
+            gitignore
+                .lines()
+                .any(|line| line == "/src-tauri/binaries/pi-sidecar/node"),
+            "darwin Node must not enter git"
+        );
+        assert!(
+            gitignore
+                .lines()
+                .any(|line| line == "/src-tauri/binaries/document-runtime/piwork-document-runtime"),
+            "macOS document-runtime helper must not enter git"
+        );
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(
+            manifest.join("binaries/windows/node.exe").is_file(),
+            "Windows bundled Node remains in the repository"
+        );
+        assert!(
+            !manifest.join("binaries/pi-sidecar/node.exe").exists(),
+            "Windows Node must not sit in the shared sidecar directory copied on every platform"
+        );
+    }
+
+    #[test]
+    fn windows_bundle_maps_node_exe_into_the_sidecar_runtime_path() {
+        let base: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(
+            base["bundle"]["resources"]["binaries/pi-sidecar"],
+            "pi-sidecar"
+        );
+        assert!(
+            base["bundle"]["resources"]
+                .get("binaries/windows/node.exe")
+                .is_none(),
+            "Windows Node must not be in the shared resource map"
+        );
+
+        let windows_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.windows.conf.json");
+        let windows: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&windows_path).expect("Windows packaging config"),
+        )
+        .unwrap();
+        assert_eq!(
+            windows["bundle"]["resources"]["binaries/windows/node.exe"],
+            "pi-sidecar/node.exe"
+        );
+    }
+
+    #[test]
+    fn web_access_extension_is_gitignored_and_bundled_by_script() {
+        let gitignore = include_str!("../../.gitignore");
+        assert!(
+            gitignore.lines().any(|line| line == "**/node_modules/"),
+            "all node_modules trees must stay out of git"
+        );
+        assert!(
+            !gitignore
+                .lines()
+                .any(|line| line
+                    .contains("pi-sidecar/builtin-extensions/pi-web-access/node_modules")),
+            "pi-web-access node_modules must not be force-tracked via gitignore exceptions"
+        );
+
+        let base: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let before_build = base["build"]["beforeBuildCommand"]
+            .as_str()
+            .expect("beforeBuildCommand");
+        assert!(
+            before_build.contains("bundle:pi-web-access"),
+            "Windows/default packaging must generate pi-web-access before bundling"
+        );
+
+        let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts");
+        assert!(
+            scripts.join("bundle-pi-web-access.sh").is_file(),
+            "macOS/Linux bundle script must exist"
+        );
+        assert!(
+            scripts.join("bundle-pi-web-access.ps1").is_file(),
+            "Windows bundle script must exist"
+        );
+
+        let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries/pi-sidecar/builtin-extensions/pi-web-access/node_modules");
+        if modules.join("pi-web-access/index.ts").is_file() {
+            assert!(
+                !modules
+                    .join("pi-web-access/pi-web-fetch-demo.mp4")
+                    .is_file(),
+                "demo video must not ship in the app bundle"
+            );
+            assert!(
+                !modules.join("pi-web-access/banner.png").is_file(),
+                "package banner must not ship in the app bundle"
+            );
+            assert!(
+                !modules.join("@mixmark-io/domino/test").exists(),
+                "extension test fixtures must not ship in the app bundle"
+            );
+        }
     }
 
     #[test]
@@ -960,5 +1296,30 @@ mod tests {
         assert!(rendered.contains("application data"));
         assert!(!rendered.contains("raw SQL secret"));
         assert_eq!(notice.code, "PIWORK-STARTUP-001");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn macos_startup_failure_keeps_the_original_error_and_exits_without_a_dialog_err() {
+        let source = include_str!("lib.rs");
+        let mac_prompt = source
+            .split("#[cfg(not(windows))]\nfn prompt_startup_failure")
+            .nth(1)
+            .expect("macOS startup failure prompt is missing")
+            .split("trait SecondInstanceWindow")
+            .next()
+            .expect("macOS startup failure prompt is unbounded");
+        assert!(mac_prompt.contains("StartupFailureDecision::Exit"));
+        assert!(!mac_prompt.contains("native startup failure dialog is unavailable"));
+
+        let setup = source
+            .split("fn application_builder()")
+            .nth(1)
+            .expect("application builder is missing")
+            .split("#[cfg_attr(mobile")
+            .next()
+            .expect("application builder is unbounded");
+        assert!(setup.contains("eprintln!(\"CoDo startup error: {error}\")"));
+        assert!(setup.contains("std::process::exit(1)"));
     }
 }
